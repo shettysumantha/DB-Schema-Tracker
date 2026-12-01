@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from openpyxl import Workbook
-from openpyxl.styles import Font, Alignment
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 
@@ -40,17 +40,41 @@ def create_table_sheet(wb: Workbook, table_name: str, columns: List[Dict[str, An
         "Column Name",
         "Data Type",
         "Nullable",
-        "Primary Key",
-        "Foreign Key",
+        "PK",
+        "FK",
         "Referenced Table",
         "Referenced Column",
-        "Default Value",
+        "Default",
         "Description",
     ]
-    ws.append([f"Table: {table_name}"] + [""] * (len(header) - 1))
+    ws.append([f"Table Documentation - {table_name}"] + [""] * (len(header) - 1))
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(header))
     ws.append(header)
-    for cell in ws[1]:
-        cell.font = Font(bold=True)
+
+    title_fill = PatternFill(fill_type="solid", fgColor="1F4E78")
+    header_fill = PatternFill(fill_type="solid", fgColor="FFD966")
+    row_fills = [
+        PatternFill(fill_type="solid", fgColor="DDEBF7"),
+        PatternFill(fill_type="solid", fgColor="FFFFFF"),
+    ]
+    grid_side = Side(style="thin", color="9ECAE1")
+    header_bottom = Side(style="medium", color="C9A227")
+
+    title_cell = ws["A1"]
+    title_cell.fill = title_fill
+    title_cell.font = Font(bold=True, color="FFFFFF", size=14)
+    title_cell.alignment = Alignment(horizontal="center", vertical="center")
+    for cell in ws[2]:
+        cell.fill = header_fill
+        cell.font = Font(bold=True, color="7F6000")
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = Border(
+            left=grid_side,
+            right=grid_side,
+            top=grid_side,
+            bottom=header_bottom,
+        )
+
     for c in sorted(columns, key=lambda item: item.get("ordinal_position", 0)):
         fk = c.get("foreign_key") or {}
         ws.append(
@@ -59,15 +83,35 @@ def create_table_sheet(wb: Workbook, table_name: str, columns: List[Dict[str, An
                 c.get("data_type"),
                 "YES" if c.get("is_nullable") else "NO",
                 "YES" if c.get("is_primary") else "",
-                fk.get("constraint_name", "") if fk else "",
+                (fk.get("constraint_name") or "YES") if fk else "",
                 fk.get("referenced_table", "") if fk else "",
                 fk.get("referenced_column", "") if fk else "",
-                c.get("column_default") or "",
-                c.get("column_comment") or "",
+                c.get("column_default") if c.get("column_default") is not None else "",
+                "",
             ]
         )
+
+    for row in ws.iter_rows(min_row=3, max_col=len(header)):
+        fill = row_fills[(row[0].row - 3) % len(row_fills)]
+        for cell in row:
+            cell.fill = fill
+            cell.alignment = Alignment(vertical="center", wrap_text=True)
+            cell.border = Border(
+                left=grid_side,
+                right=grid_side,
+                top=grid_side,
+                bottom=grid_side,
+            )
+
+    widths = [26, 24, 12, 10, 26, 28, 28, 28, 50]
+    for index, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(index)].width = width
+    ws.row_dimensions[1].height = 25
+    ws.row_dimensions[2].height = 22
     ws.freeze_panes = "A3"
-    _auto_size_columns(ws)
+    if ws.max_row >= 3:
+        last_column = get_column_letter(len(header))
+        ws.auto_filter.ref = f"A2:{last_column}{ws.max_row}"
 
 
 def create_table_index_sheet(wb: Workbook, schema_map: Dict[str, List[Dict[str, Any]]]) -> None:
@@ -137,9 +181,6 @@ def generate_excel_documentation(
     wb = Workbook()
     default_sheet = wb.active
     wb.remove(default_sheet)
-    create_readme_sheet(wb, connection_name, list(schema_map.keys()))
-    create_table_index_sheet(wb, schema_map)
-    create_table_relationships_sheet(wb, schema_map)
     for table_name, columns in schema_map.items():
         create_table_sheet(wb, table_name, columns)
     output_path.parent.mkdir(parents=True, exist_ok=True)

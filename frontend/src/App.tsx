@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchConnections,
   testConnection,
@@ -6,12 +6,13 @@ import {
   deleteConnection,
   connectDatabase,
   disconnectDatabase,
-  searchTables,
+  listTables,
   getTableSchema,
   uploadDocumentation,
   documentSingleTable,
   listJobs,
   publishGoogleSheet,
+  tableNamesTemplateUrl,
 } from "./services/api";
 
 interface Connection {
@@ -62,6 +63,74 @@ const emptyForm = {
   schema: "public",
 };
 
+function TableColumnsTable({ columns }: { columns: TableColumn[] }) {
+  const [searchTerm, setSearchTerm] = useState("");
+  const query = searchTerm.trim().toLowerCase();
+  const filteredColumns = useMemo(
+    () =>
+      columns.filter((column) =>
+        [
+          column.column_name,
+          column.data_type,
+          column.is_nullable ? "yes nullable" : "no",
+          column.is_primary ? "yes primary key pk" : "",
+          column.foreign_key?.constraint_name || "",
+          column.foreign_key?.referenced_table || "",
+          column.foreign_key?.referenced_column || "",
+          column.column_default || "",
+          column.column_comment || "",
+        ]
+          .join(" ")
+          .toLowerCase()
+          .includes(query)
+      ),
+    [columns, query]
+  );
+
+  return (
+    <>
+      <input
+        className="schema-search-input"
+        type="text"
+        value={searchTerm}
+        onChange={(event) => setSearchTerm(event.target.value)}
+        placeholder="Search columns in this table"
+        aria-label="Search columns in this table"
+      />
+      {filteredColumns.length > 0 ? (
+        <div className="table-grid">
+          <div className="table-row header-row">
+            <div>Column Name</div>
+            <div>Data Type</div>
+            <div>Nullable</div>
+            <div>PK</div>
+            <div>FK</div>
+            <div>Referenced Table</div>
+            <div>Referenced Column</div>
+            <div>Default</div>
+            <div>Description</div>
+          </div>
+          {filteredColumns.map((column) => (
+            <div className="table-row" key={column.column_name}>
+              <div>{column.column_name}</div>
+              <div>{column.data_type}</div>
+              <div>{column.is_nullable ? "YES" : "NO"}</div>
+              <div>{column.is_primary ? "YES" : ""}</div>
+              <div>{column.foreign_key?.constraint_name || ""}</div>
+              <div>{column.foreign_key?.referenced_table || ""}</div>
+              <div>{column.foreign_key?.referenced_column || ""}</div>
+              <div>{column.column_default || ""}</div>
+              <div>{column.column_comment || ""}</div>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="empty-state">No columns match your search.</div>
+      )}
+    </>
+  );
+}
+
 function App() {
   const [connections, setConnections] = useState<Connection[]>([]);
   const [selectedConnection, setSelectedConnection] = useState<string>("");
@@ -71,6 +140,7 @@ function App() {
   const [testStatus, setTestStatus] = useState<string>("");
   const [searchTerm, setSearchTerm] = useState("");
   const [searchResults, setSearchResults] = useState<string[]>([]);
+  const tableListCache = useRef(new Map<string, Promise<string[]>>());
   const [selectedTable, setSelectedTable] = useState<string>("");
   const [schema, setSchema] = useState<TableColumn[]>([]);
   const [tableInfo, setTableInfo] = useState({ table_name: "", connection_name: "", schema: "", column_count: 0 });
@@ -79,6 +149,13 @@ function App() {
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadStatus, setUploadStatus] = useState<string>("");
   const [uploadSummary, setUploadSummary] = useState<JobSummary | null>(null);
+  const [bulkTableNames, setBulkTableNames] = useState<string[]>([]);
+  const [bulkConnectionId, setBulkConnectionId] = useState("");
+  const [bulkTableSearchTerm, setBulkTableSearchTerm] = useState("");
+  const [bulkTablePage, setBulkTablePage] = useState(0);
+  const [bulkSchema, setBulkSchema] = useState<TableColumn[]>([]);
+  const [bulkTableInfo, setBulkTableInfo] = useState({ table_name: "", connection_name: "", schema: "", column_count: 0 });
+  const [bulkSchemaLoading, setBulkSchemaLoading] = useState(false);
   const [jobs, setJobs] = useState<any[]>([]);
   const [errorMessage, setErrorMessage] = useState<string>("");
   const [downloadLink, setDownloadLink] = useState<string>("");
@@ -89,18 +166,26 @@ function App() {
     () => connections.find((item) => item.id === selectedConnection),
     [connections, selectedConnection]
   );
+  const filteredBulkTableNames = useMemo(() => {
+    const query = bulkTableSearchTerm.trim().toLowerCase();
+    const tables = bulkConnectionId === selectedConnection ? bulkTableNames : [];
+    return query ? tables.filter((table) => table.toLowerCase().includes(query)) : tables;
+  }, [bulkConnectionId, bulkTableNames, bulkTableSearchTerm, selectedConnection]);
+  const activeBulkTable = filteredBulkTableNames[bulkTablePage] || "";
 
   const refreshConnections = async () => {
     try {
       const items = await fetchConnections();
       setConnections(items || []);
       if (!selectedConnection && items.length > 0) {
-        setSelectedConnection(items[0].id);
+        const preferredConnection = items.find((item: Connection) => item.is_connected) || items[0];
+        setSelectedConnection(preferredConnection.id);
       }
       if (selectedConnection) {
         const exists = items.some((item: Connection) => item.id === selectedConnection);
         if (!exists) {
-          setSelectedConnection(items[0]?.id || "");
+          const preferredConnection = items.find((item: Connection) => item.is_connected) || items[0];
+          setSelectedConnection(preferredConnection?.id || "");
         }
       }
     } catch {
@@ -142,19 +227,86 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (!searchTerm || !selectedConnection) {
+    const query = searchTerm.trim().toLowerCase();
+    if (!query || !selectedConnection) {
       setSearchResults([]);
+      setSearchLoading(false);
       return;
     }
-    const timer = window.setTimeout(() => {
-      setSearchLoading(true);
-      searchTables(selectedConnection, searchTerm)
-        .then((data) => setSearchResults(data.tables || []))
-        .catch(() => setErrorMessage("Unable to search tables. Please try again."))
-        .finally(() => setSearchLoading(false));
-    }, 400);
-    return () => window.clearTimeout(timer);
+
+    let cancelled = false;
+    setSearchLoading(true);
+    setErrorMessage("");
+    let tablesPromise = tableListCache.current.get(selectedConnection);
+    if (!tablesPromise) {
+      tablesPromise = listTables(selectedConnection, 10000).then((data) => data.tables || []);
+      tableListCache.current.set(selectedConnection, tablesPromise);
+    }
+
+    tablesPromise
+      .then((tables) => {
+        if (!cancelled) {
+          setSearchResults(tables.filter((table) => table.toLowerCase().includes(query)).slice(0, 50));
+        }
+      })
+      .catch((error: Error) => {
+        if (tableListCache.current.get(selectedConnection) === tablesPromise) {
+          tableListCache.current.delete(selectedConnection);
+        }
+        if (!cancelled) {
+          setSearchResults([]);
+          setErrorMessage(error.message || "Unable to search tables. Please try again.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setSearchLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [searchTerm, selectedConnection]);
+
+  useEffect(() => {
+    if (!activeBulkTable || !selectedConnection) {
+      setBulkSchema([]);
+      setBulkTableInfo({ table_name: "", connection_name: "", schema: "", column_count: 0 });
+      setBulkSchemaLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      getTableSchema(selectedConnection, activeBulkTable)
+        .then((data) => {
+          if (!cancelled) {
+            setBulkTableInfo(data);
+            setBulkSchema(data.columns || []);
+          }
+        })
+        .catch((error: Error) => {
+          if (!cancelled) {
+            setErrorMessage(error.message || `Unable to load table structure for ${activeBulkTable}.`);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setBulkSchemaLoading(false);
+          }
+        });
+    }, 200);
+
+    setBulkSchema([]);
+    setBulkTableInfo({ table_name: "", connection_name: "", schema: "", column_count: 0 });
+    setBulkSchemaLoading(true);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeBulkTable, selectedConnection]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -245,6 +397,7 @@ function App() {
   };
 
   const handleSelectTable = (table: string) => {
+    setBulkConnectionId("");
     setSelectedTable(table);
     setSearchTerm(table);
   };
@@ -276,9 +429,25 @@ function App() {
     }
     setUploadStatus("Processing uploaded file...");
     setErrorMessage("");
+    setUploadSummary(null);
+    setBulkTableNames([]);
+    setBulkConnectionId("");
+    setBulkTableSearchTerm("");
+    setBulkTablePage(0);
+    setBulkSchema([]);
+    setSchema([]);
     try {
       const result = await uploadDocumentation(selectedConnection, uploadFile);
-      setUploadSummary(result.summary);
+      const summary = result.summary;
+      const notFoundList = summary.not_found_list
+        ?? (Array.isArray(summary.not_found) ? summary.not_found : []);
+      setUploadSummary({
+        ...summary,
+        not_found: Array.isArray(summary.not_found) ? summary.not_found.length : summary.not_found,
+        not_found_list: notFoundList,
+      });
+      setBulkTableNames(summary.found || []);
+      setBulkConnectionId(selectedConnection);
       setDownloadLink(result.download_url);
       setUploadStatus("Bulk documentation completed.");
     } catch (error: any) {
@@ -375,7 +544,7 @@ function App() {
             <p className="eyebrow">Search Table</p>
             <h2>Search database tables</h2>
           </div>
-          {searchLoading && <div className="status-chip">Searching tables...</div>}
+          {searchLoading && <div className="status-chip">Loading table names...</div>}
         </div>
         <input
           type="text"
@@ -384,7 +553,7 @@ function App() {
           placeholder="🔍 Enter table name"
         />
         <div className="search-results">
-          {searchResults.length === 0 && searchTerm && !searchLoading && <p className="muted">No matching tables found.</p>}
+          {searchResults.length === 0 && searchTerm.trim() && !searchLoading && <p className="muted">No matching tables found.</p>}
           {searchResults.map((table) => (
             <button
               key={table}
@@ -414,10 +583,18 @@ function App() {
           </div>
           {uploadStatus && <div className="status-chip">{uploadStatus}</div>}
         </div>
-        <p className="note">Supported formats: CSV, XLSX, XLS. The first column should contain table names.</p>
+        <p className="note">
+          Upload target: {selectedConnectionMeta
+            ? `${selectedConnectionMeta.name} (${selectedConnectionMeta.is_connected ? "Connected" : "Not connected"})`
+            : "No database selected"}.
+          {" "}Download the Excel template, paste table names under the “Table Name” header, then upload it.
+        </p>
         <div className="file-upload-row">
           <input type="file" accept=".csv,.xlsx,.xls" onChange={(event) => setUploadFile(event.target.files?.[0] ?? null)} />
-          <button className="primary-button" onClick={handleUpload} disabled={!uploadFile}>
+          <a className="secondary-button" href={tableNamesTemplateUrl()} download>
+            Download Excel Template
+          </a>
+          <button className="primary-button" onClick={handleUpload} disabled={!uploadFile || !selectedConnectionMeta?.is_connected}>
             Upload &amp; Process
           </button>
         </div>
@@ -445,18 +622,17 @@ function App() {
             </div>
           </div>
           <div className="table-list">
-            <div>
-              <h3>Processed Tables</h3>
-              {uploadSummary.found.map((table) => (
-                <p key={table}>✓ {table}</p>
-              ))}
-            </div>
-            <div>
-              <h3>Not Found</h3>
-              {uploadSummary.not_found_list.map((table) => (
-                <p key={table}>✕ {table}</p>
-              ))}
-            </div>
+            <p className="muted">Processed table structures are available below, one table at a time.</p>
+            {uploadSummary.not_found_list.length > 0 && (
+              <details className="not-found-details">
+                <summary>Show {uploadSummary.not_found} table names not found</summary>
+                <ul>
+                  {uploadSummary.not_found_list.map((table) => (
+                    <li key={table}>{table}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
           </div>
           <div className="download-row">
             {downloadLink && (
@@ -469,6 +645,61 @@ function App() {
             </button>
           </div>
           {googleSheetStatus && <p className="muted">{googleSheetStatus}</p>}
+        </section>
+      )}
+
+      {bulkConnectionId === selectedConnection && bulkTableNames.length > 0 && (
+        <section className="panel schema-panel">
+          <div className="section-header">
+            <div>
+              <p className="eyebrow">Uploaded Table Structures</p>
+              <h2>{activeBulkTable || "No matching tables"}</h2>
+              {bulkTableInfo.table_name === activeBulkTable && (
+                <p>
+                  Database: {bulkTableInfo.connection_name} • Schema: {bulkTableInfo.schema} • Columns: {bulkTableInfo.column_count}
+                </p>
+              )}
+            </div>
+            {bulkSchemaLoading && <div className="status-chip">Loading table structure...</div>}
+          </div>
+          <div className="bulk-structure-controls">
+            <input
+              type="text"
+              value={bulkTableSearchTerm}
+              onChange={(event) => {
+                setBulkTableSearchTerm(event.target.value);
+                setBulkTablePage(0);
+              }}
+              placeholder="Search uploaded table names"
+              aria-label="Search uploaded table names"
+            />
+            <div className="pagination-controls">
+              <button
+                className="secondary-button"
+                onClick={() => setBulkTablePage((page) => Math.max(0, page - 1))}
+                disabled={bulkTablePage <= 0}
+              >
+                Previous
+              </button>
+              <span>
+                {filteredBulkTableNames.length > 0 ? bulkTablePage + 1 : 0} of {filteredBulkTableNames.length}
+              </span>
+              <button
+                className="secondary-button"
+                onClick={() => setBulkTablePage((page) => Math.min(filteredBulkTableNames.length - 1, page + 1))}
+                disabled={bulkTablePage >= filteredBulkTableNames.length - 1}
+              >
+                Next
+              </button>
+            </div>
+          </div>
+          {bulkSchemaLoading ? (
+            <div className="empty-state">Loading {activeBulkTable}...</div>
+          ) : activeBulkTable ? (
+            <TableColumnsTable key={activeBulkTable} columns={bulkSchema} />
+          ) : (
+            <div className="empty-state">No table names match your search.</div>
+          )}
         </section>
       )}
 
@@ -488,32 +719,7 @@ function App() {
               </a>
             )}
           </div>
-          <div className="table-grid">
-            <div className="table-row header-row">
-              <div>Column Name</div>
-              <div>Data Type</div>
-              <div>Nullable</div>
-              <div>PK</div>
-              <div>FK</div>
-              <div>Referenced Table</div>
-              <div>Referenced Column</div>
-              <div>Default</div>
-              <div>Description</div>
-            </div>
-            {schema.map((column) => (
-              <div className="table-row" key={column.column_name}>
-                <div>{column.column_name}</div>
-                <div>{column.data_type}</div>
-                <div>{column.is_nullable ? "YES" : "NO"}</div>
-                <div>{column.is_primary ? "YES" : ""}</div>
-                <div>{column.foreign_key?.constraint_name || ""}</div>
-                <div>{column.foreign_key?.referenced_table || ""}</div>
-                <div>{column.foreign_key?.referenced_column || ""}</div>
-                <div>{column.column_default || ""}</div>
-                <div>{column.column_comment || ""}</div>
-              </div>
-            ))}
-          </div>
+          <TableColumnsTable key={tableInfo.table_name} columns={schema} />
         </section>
       )}
 

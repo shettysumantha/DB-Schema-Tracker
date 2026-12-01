@@ -1,5 +1,6 @@
 import csv
 import json
+import logging
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -10,14 +11,17 @@ import psycopg2
 import xlrd
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from openpyxl.styles import Alignment, Font, PatternFill
 from pydantic import BaseModel, Field, validator
 
 import connection_manager
 import document_generator
 import job_store
-from database import get_table_columns, list_tables, search_tables, test_connection
+from database import get_table_columns, get_tables_columns, list_tables, search_tables, test_connection
 from google_sheets import GoogleSheetsClient
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Database Schema Documentation API", version="1.0")
 
@@ -144,10 +148,16 @@ def api_list_tables(connection_id: str, q: Optional[str] = None, limit: int = 50
     connection_record = connection_manager.get_connection_record(connection_id)
     if not connection_record:
         raise HTTPException(status_code=404, detail="Database connection not found")
-    if q:
-        tables = search_tables(connection_record, q, exact=False, limit=limit)
-    else:
-        tables = list_tables(connection_record, limit=limit)
+    try:
+        if q:
+            tables = search_tables(connection_record, q, exact=False, limit=limit)
+        else:
+            tables = list_tables(connection_record, limit=limit)
+    except psycopg2.OperationalError:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to reach the PostgreSQL database. Check the saved host, port, and network access, then reconnect.",
+        )
     return {"tables": tables}
 
 
@@ -158,7 +168,13 @@ def api_search_tables(connection_id: str, q: Optional[str] = None) -> Dict[str, 
     connection_record = connection_manager.get_connection_record(connection_id)
     if not connection_record:
         raise HTTPException(status_code=404, detail="Database connection not found")
-    tables = search_tables(connection_record, q)
+    try:
+        tables = search_tables(connection_record, q)
+    except psycopg2.OperationalError:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to reach the PostgreSQL database. Check the saved host, port, and network access, then reconnect.",
+        )
     return {"tables": tables}
 
 
@@ -230,7 +246,7 @@ def _load_table_names_from_excel(file_bytes: bytes, is_xls: bool = False) -> Lis
     else:
         workbook = openpyxl.load_workbook(BytesIO(file_bytes), read_only=True, data_only=True)
         sheet = workbook.active
-        rows = [[cell.value for cell in row] for row in sheet.iter_rows(values_only=True)]
+        rows = [list(row) for row in sheet.iter_rows(values_only=True)]
     if not rows:
         raise ValueError("Uploaded file is empty")
     headers = [str(cell).strip().lower() if cell is not None else "" for cell in rows[0]]
@@ -247,6 +263,29 @@ def _load_table_names_from_excel(file_bytes: bytes, is_xls: bool = False) -> Lis
             if value:
                 result.append(value)
     return result
+
+
+@app.get("/api/documentation/upload-template")
+def api_download_upload_template() -> StreamingResponse:
+    workbook = openpyxl.Workbook()
+    worksheet = workbook.active
+    worksheet.title = "Table Names"
+    worksheet["A1"] = "Table Name"
+    worksheet["A1"].font = Font(bold=True, color="FFFFFF")
+    worksheet["A1"].fill = PatternFill(fill_type="solid", fgColor="1F4E78")
+    worksheet["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    worksheet.column_dimensions["A"].width = 36
+    worksheet.row_dimensions[1].height = 22
+    worksheet.freeze_panes = "A2"
+
+    output = BytesIO()
+    workbook.save(output)
+    output.seek(0)
+    return StreamingResponse(
+        output,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="table_names_template.xlsx"'},
+    )
 
 
 @app.post("/api/documentation/upload")
@@ -271,19 +310,12 @@ def api_upload_documentation(connection_id: str, file: UploadFile = File(...)) -
         if not table_names:
             raise ValueError("Uploaded file does not contain any table names.")
 
-        found = []
-        not_found = []
-        schema_map: Dict[str, Any] = {}
-        for table_name in table_names:
-            matches = search_tables(connection_record, table_name, exact=True)
-            if table_name in matches:
-                try:
-                    schema_map[table_name] = get_table_columns(connection_record, table_name)
-                    found.append(table_name)
-                except Exception:
-                    not_found.append(table_name)
-            else:
-                not_found.append(table_name)
+        retrieved_schemas = get_tables_columns(connection_record, table_names)
+        found = [name for name in table_names if retrieved_schemas.get(name)]
+        not_found = [name for name in table_names if name not in found]
+        schema_map = {name: retrieved_schemas[name] for name in found}
+        if not found:
+            raise HTTPException(status_code=404, detail="None of the uploaded table names were found in the selected database.")
 
         job = job_store.create_job("bulk", connection_id, table_names)
         output_path = job_store.download_path(job["id"])
@@ -307,13 +339,21 @@ def api_upload_documentation(connection_id: str, file: UploadFile = File(...)) -
                 "processed": len(found),
                 "not_found": len(not_found),
                 "found": found,
-                "not_found": not_found,
+                "not_found_list": not_found,
             },
             "download_url": f"/api/documentation/{job['id']}/download",
         }
+    except HTTPException:
+        raise
+    except psycopg2.OperationalError:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to reach the PostgreSQL database. Check the saved host, port, and network access, then reconnect.",
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception:
+        logger.exception("Failed to process bulk documentation upload")
         raise HTTPException(status_code=500, detail="Unable to process uploaded table list")
 
 

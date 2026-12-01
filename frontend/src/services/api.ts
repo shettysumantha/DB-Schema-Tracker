@@ -64,8 +64,8 @@ export async function searchTables(connectionId: string, query: string) {
   return fetchJson(`${API_BASE}/tables/search?connection_id=${encodeURIComponent(connectionId)}&q=${encodeURIComponent(query)}`);
 }
 
-export async function listTables(connectionId: string) {
-  return fetchJson(`${API_BASE}/tables?connection_id=${encodeURIComponent(connectionId)}`);
+export async function listTables(connectionId: string, limit = 10000) {
+  return fetchJson(`${API_BASE}/tables?connection_id=${encodeURIComponent(connectionId)}&limit=${limit}`);
 }
 
 export async function getTableSchema(connectionId: string, tableName: string) {
@@ -103,6 +103,10 @@ export async function uploadDocumentation(connectionId: string, file: File) {
     result.download_url = resolveDownloadUrl(result.download_url);
   }
   return result;
+}
+
+export function tableNamesTemplateUrl() {
+  return `${API_BASE}/documentation/upload-template`;
 }
 
 export async function listJobs() {
