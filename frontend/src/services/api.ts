@@ -92,10 +92,20 @@ export async function documentSingleTable(connectionId: string, tableName: strin
   return result;
 }
 
-export async function uploadDocumentation(connectionId: string, file: File) {
+export type UploadTemplateType = "table" | "user-wise";
+
+export async function uploadDocumentation(
+  connectionId: string,
+  file: File,
+  templateType: UploadTemplateType = "table"
+) {
   const formData = new FormData();
   formData.append("file", file);
-  const result = await fetchJson(`${API_BASE}/documentation/upload?connection_id=${encodeURIComponent(connectionId)}`, {
+  const query = new URLSearchParams({
+    connection_id: connectionId,
+    template_type: templateType,
+  });
+  const result = await fetchJson(`${API_BASE}/documentation/upload?${query}`, {
     method: "POST",
     body: formData,
   });
@@ -105,8 +115,9 @@ export async function uploadDocumentation(connectionId: string, file: File) {
   return result;
 }
 
-export function tableNamesTemplateUrl() {
-  return `${API_BASE}/documentation/upload-template`;
+export function tableNamesTemplateUrl(templateType: UploadTemplateType = "table") {
+  const query = new URLSearchParams({ template_type: templateType });
+  return `${API_BASE}/documentation/upload-template?${query}`;
 }
 
 export async function listJobs() {

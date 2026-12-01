@@ -14,6 +14,7 @@ import {
   publishGoogleSheet,
   tableNamesTemplateUrl,
 } from "./services/api";
+import type { UploadTemplateType } from "./services/api";
 
 interface Connection {
   id: string;
@@ -147,6 +148,7 @@ function App() {
   const [searchLoading, setSearchLoading] = useState(false);
   const [schemaLoading, setSchemaLoading] = useState(false);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadTemplateType, setUploadTemplateType] = useState<UploadTemplateType>("table");
   const [uploadStatus, setUploadStatus] = useState<string>("");
   const [uploadSummary, setUploadSummary] = useState<JobSummary | null>(null);
   const [bulkTableNames, setBulkTableNames] = useState<string[]>([]);
@@ -437,7 +439,7 @@ function App() {
     setBulkSchema([]);
     setSchema([]);
     try {
-      const result = await uploadDocumentation(selectedConnection, uploadFile);
+      const result = await uploadDocumentation(selectedConnection, uploadFile, uploadTemplateType);
       const summary = result.summary;
       const notFoundList = summary.not_found_list
         ?? (Array.isArray(summary.not_found) ? summary.not_found : []);
@@ -587,12 +589,28 @@ function App() {
           Upload target: {selectedConnectionMeta
             ? `${selectedConnectionMeta.name} (${selectedConnectionMeta.is_connected ? "Connected" : "Not connected"})`
             : "No database selected"}.
-          {" "}Download the Excel template, paste table names under the “Table Name” header, then upload it.
+          {" "}Choose a format and download its matching template before uploading.
+          {uploadTemplateType === "user-wise" && " Add a Username for every Table Name to group tables into one sheet per user."}
         </p>
         <div className="file-upload-row">
+          <label className="upload-template-field">
+            Workbook format
+            <select
+              value={uploadTemplateType}
+              onChange={(event) => {
+                const value = event.target.value;
+                if (value === "table" || value === "user-wise") {
+                  setUploadTemplateType(value);
+                }
+              }}
+            >
+              <option value="table">One table per sheet</option>
+              <option value="user-wise">One sheet per username</option>
+            </select>
+          </label>
           <input type="file" accept=".csv,.xlsx,.xls" onChange={(event) => setUploadFile(event.target.files?.[0] ?? null)} />
-          <a className="secondary-button" href={tableNamesTemplateUrl()} download>
-            Download Excel Template
+          <a className="secondary-button" href={tableNamesTemplateUrl(uploadTemplateType)} download>
+            Download {uploadTemplateType === "user-wise" ? "User-wise" : "Table"} Template
           </a>
           <button className="primary-button" onClick={handleUpload} disabled={!uploadFile || !selectedConnectionMeta?.is_connected}>
             Upload &amp; Process

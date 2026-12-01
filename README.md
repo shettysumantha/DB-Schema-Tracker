@@ -331,8 +331,18 @@ GET http://localhost:8000/api/tables/{table_name}/schema?connection_id=xxx
 POST http://localhost:8000/api/documentation/table
 Body: { "connection_id": "...", "table_name": "..." }
 
-# Upload bulk table list
-POST http://localhost:8000/api/documentation/upload?connection_id=xxx
+# Download the default template (one table per worksheet)
+GET http://localhost:8000/api/documentation/upload-template?template_type=table
+
+# Download the user-wise template (Table Name, Username columns)
+GET http://localhost:8000/api/documentation/upload-template?template_type=user-wise
+
+# Upload a bulk table list using the selected template type
+POST http://localhost:8000/api/documentation/upload?connection_id=xxx&template_type=table
+Body: multipart/form-data file upload
+
+# User-wise upload; generates one worksheet per username, with table blocks separated by four blank rows
+POST http://localhost:8000/api/documentation/upload?connection_id=xxx&template_type=user-wise
 Body: multipart/form-data file upload
 
 # Download documentation

@@ -136,6 +136,14 @@ p {
   min-width: 220px;
 }
 
+.upload-template-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: #334155;
+  font-weight: 600;
+}
+
 input[type="text"],
 input[type="number"],
 input[type="password"],

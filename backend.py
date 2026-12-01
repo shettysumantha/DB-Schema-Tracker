@@ -238,15 +238,21 @@ def _load_table_names_from_csv(content: str) -> List[str]:
     return result
 
 
-def _load_table_names_from_excel(file_bytes: bytes, is_xls: bool = False) -> List[str]:
+def _load_excel_rows(file_bytes: bytes, is_xls: bool = False) -> List[List[Any]]:
     if is_xls:
         workbook = xlrd.open_workbook(file_contents=file_bytes)
         sheet = workbook.sheet_by_index(0)
-        rows = [sheet.row_values(i) for i in range(sheet.nrows)]
-    else:
-        workbook = openpyxl.load_workbook(BytesIO(file_bytes), read_only=True, data_only=True)
+        return [sheet.row_values(i) for i in range(sheet.nrows)]
+    workbook = openpyxl.load_workbook(BytesIO(file_bytes), read_only=True, data_only=True)
+    try:
         sheet = workbook.active
-        rows = [list(row) for row in sheet.iter_rows(values_only=True)]
+        return [list(row) for row in sheet.iter_rows(values_only=True)]
+    finally:
+        workbook.close()
+
+
+def _load_table_names_from_excel(file_bytes: bytes, is_xls: bool = False) -> List[str]:
+    rows = _load_excel_rows(file_bytes, is_xls)
     if not rows:
         raise ValueError("Uploaded file is empty")
     headers = [str(cell).strip().lower() if cell is not None else "" for cell in rows[0]]
@@ -265,48 +271,111 @@ def _load_table_names_from_excel(file_bytes: bytes, is_xls: bool = False) -> Lis
     return result
 
 
+def _load_user_table_mappings_from_rows(rows: List[List[Any]]) -> List[tuple[str, str]]:
+    if not rows:
+        raise ValueError("Uploaded file is empty")
+    headers = [
+        str(cell).strip().lower().replace("_", " ") if cell is not None else ""
+        for cell in rows[0]
+    ]
+    table_column = next(
+        (index for index, name in enumerate(headers) if name in {"table name", "table", "tablename"}),
+        None,
+    )
+    username_column = next(
+        (index for index, name in enumerate(headers) if name in {"username", "user name", "user"}),
+        None,
+    )
+    if table_column is None or username_column is None:
+        raise ValueError("User-wise template must include 'Table Name' and 'Username' columns.")
+
+    mappings = []
+    for row_number, row in enumerate(rows[1:], start=2):
+        table_name = str(row[table_column]).strip() if len(row) > table_column and row[table_column] is not None else ""
+        if not table_name:
+            continue
+        username = str(row[username_column]).strip() if len(row) > username_column and row[username_column] is not None else ""
+        if not username:
+            raise ValueError(f"Username is required for table '{table_name}' on row {row_number}.")
+        mappings.append((username, table_name))
+    if not mappings:
+        raise ValueError("Uploaded file does not contain any table/user rows.")
+    return mappings
+
+
+def _load_user_table_mappings_from_csv(content: str) -> List[tuple[str, str]]:
+    return _load_user_table_mappings_from_rows(list(csv.reader(content.splitlines())))
+
+
+def _load_user_table_mappings_from_excel(file_bytes: bytes, is_xls: bool = False) -> List[tuple[str, str]]:
+    return _load_user_table_mappings_from_rows(_load_excel_rows(file_bytes, is_xls))
+
+
 @app.get("/api/documentation/upload-template")
-def api_download_upload_template() -> StreamingResponse:
+def api_download_upload_template(template_type: str = "table") -> StreamingResponse:
+    if template_type not in {"table", "user-wise"}:
+        raise HTTPException(status_code=400, detail="Unsupported upload template type.")
+
     workbook = openpyxl.Workbook()
     worksheet = workbook.active
     worksheet.title = "Table Names"
-    worksheet["A1"] = "Table Name"
-    worksheet["A1"].font = Font(bold=True, color="FFFFFF")
-    worksheet["A1"].fill = PatternFill(fill_type="solid", fgColor="1F4E78")
-    worksheet["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    headers = ["Table Name", "Username"] if template_type == "user-wise" else ["Table Name"]
+    for column_index, header in enumerate(headers, start=1):
+        cell = worksheet.cell(row=1, column=column_index, value=header)
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill(fill_type="solid", fgColor="1F4E78")
+        cell.alignment = Alignment(horizontal="center", vertical="center")
     worksheet.column_dimensions["A"].width = 36
+    if template_type == "user-wise":
+        worksheet.column_dimensions["B"].width = 28
     worksheet.row_dimensions[1].height = 22
     worksheet.freeze_panes = "A2"
 
     output = BytesIO()
     workbook.save(output)
     output.seek(0)
+    filename = "user_wise_table_names_template.xlsx" if template_type == "user-wise" else "table_names_template.xlsx"
     return StreamingResponse(
         output,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": 'attachment; filename="table_names_template.xlsx"'},
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
 @app.post("/api/documentation/upload")
-def api_upload_documentation(connection_id: str, file: UploadFile = File(...)) -> Dict[str, Any]:
+def api_upload_documentation(
+    connection_id: str,
+    file: UploadFile = File(...),
+    template_type: str = "table",
+) -> Dict[str, Any]:
     connection_record = connection_manager.get_connection_record(connection_id)
     if not connection_record:
         raise HTTPException(status_code=404, detail="Database connection not found")
 
     try:
         raw_bytes = file.file.read()
-        if file.filename.lower().endswith(".csv"):
-            table_names = _load_table_names_from_csv(raw_bytes.decode("utf-8-sig"))
-        elif file.filename.lower().endswith(".xlsx"):
-            table_names = _load_table_names_from_excel(raw_bytes)
-        elif file.filename.lower().endswith(".xls"):
-            table_names = _load_table_names_from_excel(raw_bytes, is_xls=True)
-        else:
+        if template_type not in {"table", "user-wise"}:
+            raise ValueError("Unsupported upload template type.")
+        is_csv = file.filename.lower().endswith(".csv")
+        is_xlsx = file.filename.lower().endswith(".xlsx")
+        is_xls = file.filename.lower().endswith(".xls")
+        if not (is_csv or is_xlsx or is_xls):
             raise ValueError("Unsupported file type. Supported files: CSV, XLSX, XLS.")
 
-        table_names = [name.strip() for name in table_names if name.strip()]
-        table_names = list(dict.fromkeys(table_names))
+        if template_type == "user-wise":
+            if is_csv:
+                user_table_mappings = _load_user_table_mappings_from_csv(raw_bytes.decode("utf-8-sig"))
+            else:
+                user_table_mappings = _load_user_table_mappings_from_excel(raw_bytes, is_xls=is_xls)
+            user_table_mappings = list(dict.fromkeys(user_table_mappings))
+            table_names = list(dict.fromkeys(table_name for _, table_name in user_table_mappings))
+        else:
+            if is_csv:
+                table_names = _load_table_names_from_csv(raw_bytes.decode("utf-8-sig"))
+            else:
+                table_names = _load_table_names_from_excel(raw_bytes, is_xls=is_xls)
+            table_names = [name.strip() for name in table_names if name.strip()]
+            table_names = list(dict.fromkeys(table_names))
         if not table_names:
             raise ValueError("Uploaded file does not contain any table names.")
 
@@ -319,11 +388,20 @@ def api_upload_documentation(connection_id: str, file: UploadFile = File(...)) -
 
         job = job_store.create_job("bulk", connection_id, table_names)
         output_path = job_store.download_path(job["id"])
-        document_generator.generate_excel_documentation(schema_map, output_path, connection_record["name"])
+        if template_type == "user-wise":
+            user_schema_map: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+            for username, table_name in user_table_mappings:
+                columns = retrieved_schemas.get(table_name)
+                if columns:
+                    user_schema_map.setdefault(username, {})[table_name] = columns
+            document_generator.generate_userwise_excel_documentation(user_schema_map, output_path)
+        else:
+            document_generator.generate_excel_documentation(schema_map, output_path, connection_record["name"])
         job_store.update_job(
             job["id"],
             status="completed",
             summary={
+                "template_type": template_type,
                 "total": len(table_names),
                 "processed": len(found),
                 "not_found": len(not_found),
@@ -335,6 +413,7 @@ def api_upload_documentation(connection_id: str, file: UploadFile = File(...)) -
         return {
             "job_id": job["id"],
             "summary": {
+                "template_type": template_type,
                 "total": len(table_names),
                 "processed": len(found),
                 "not_found": len(not_found),
